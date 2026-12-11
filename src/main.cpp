@@ -1,38 +1,35 @@
 #include <Arduino.h>
 #include <HardwareTimer.h>
 
-// ================= KONFIGURASI PIN =================
-#define PIN_CKP        PA0   // Input pulser 12-1 (0-3.3V)
-#define PIN_TPS        PA1   // ADC TPS
-#define PIN_EOT        PA2   // ADC Engine Oil Temp
-#define PIN_O2         PA3   // ADC O2 Sensor
-#define PIN_COIL       PB12  // Output IGBT Koil (HIGH = Dwell, LOW = Spark)
-#define PIN_INJ        PB13  // Output MOSFET Injektor (HIGH = Open)
-#define PIN_PUMP       PB14  // Relay Fuel Pump
-#define PIN_LED        PC13  // LED Status
+#define PIN_CKP        PA0
+#define PIN_TPS        PA1
+#define PIN_EOT        PA2
+#define PIN_O2         PA3
+#define PIN_COIL       PB12
+#define PIN_INJ        PB13
+#define PIN_PUMP       PB14
+#define PIN_LED        PC13
 
-// ================= KONFIGURASI MESIN =================
 #define TEETH_TOTAL         12
-#define TEETH_PHYSICAL      11     // 12 - 1
-#define TOOTH1_ANGLE_BTDC   200.0f // Gigi #1 setelah ompong di 200 deg BTDC
+#define TEETH_PHYSICAL      11
+#define TOOTH1_ANGLE_BTDC   200.0f
+#define TPS_LEN             22
+#define RPM_LEN             57
 
-// ================= SUMBU MAP (22 x 61) =================
-const uint8_t TPS_AXIS[22] = {
+const uint8_t TPS_AXIS[TPS_LEN] = {
   0, 2, 5, 10, 15, 20, 25, 30, 35, 40, 45,
   50, 55, 60, 65, 70, 75, 80, 85, 90, 95, 100
 };
 
-const uint16_t RPM_AXIS[61] = {
+const uint16_t RPM_AXIS[RPM_LEN] = {
   1000, 1250, 1500, 1750, 2000, 2250, 2500, 2750, 3000, 3250,
   3500, 3750, 4000, 4250, 4500, 4750, 5000, 5250, 5500, 5750,
   6000, 6250, 6500, 6750, 7000, 7250, 7500, 7750, 8000, 8250,
   8500, 8750, 9000, 9250, 9500, 9750, 10000, 10250, 10500, 10750,
   11000, 11250, 11500, 11750, 12000, 12250, 12500, 12750, 13000, 13250,
-  13500, 13750, 14000, 14250, 14500, 14750, 15000, 15250, 15500, 15750,
-  16000
+  13500, 13750, 14000, 14250, 14500, 14750, 15000
 };
 
-// ================= STRUKTUR DATA ECU =================
 struct EcuConfig {
   uint16_t revLimiterRpm;
   uint16_t crankingPulseUs;
@@ -42,14 +39,12 @@ struct EcuConfig {
   uint16_t tpsAdcMax;
   int8_t   ignTrimDeg;
   int16_t  fuelTrimPct;
-  uint8_t  o2ClosedLoopEnable;
-  uint16_t fuelMap[22][61];
-  int8_t   ignMap[22][61];
+  uint16_t fuelMap[TPS_LEN][RPM_LEN];
+  int8_t   ignMap[TPS_LEN][RPM_LEN];
 };
 
 EcuConfig ecu;
 
-// ================= VARIABEL REALTIME & DECODER =================
 volatile uint32_t lastToothTimeUs = 0;
 volatile uint32_t prevToothDtUs   = 0;
 volatile uint32_t usPerDegree     = 0;
@@ -67,21 +62,18 @@ HardwareTimer *ignTimer = new HardwareTimer(TIM2);
 HardwareTimer *injTimer = new HardwareTimer(TIM3);
 
 void loadDefaultMaps() {
-  ecu.revLimiterRpm      = 13500;
-  ecu.crankingPulseUs    = 4500;
-  ecu.dwellTimeUs        = 2800;
-  ecu.injDeadTimeUs      = 800;
-  ecu.tpsAdcMin          = 400;
-  ecu.tpsAdcMax          = 3600;
-  ecu.ignTrimDeg         = 0;
-  ecu.fuelTrimPct        = 0;
-  ecu.o2ClosedLoopEnable = 0;
+  ecu.revLimiterRpm   = 13500;
+  ecu.crankingPulseUs = 4500;
+  ecu.dwellTimeUs     = 2800;
+  ecu.injDeadTimeUs   = 800;
+  ecu.tpsAdcMin       = 400;
+  ecu.tpsAdcMax       = 3600;
+  ecu.ignTrimDeg      = 0;
+  ecu.fuelTrimPct     = 0;
 
-  for (uint8_t t = 0; t < 22; t++) {
-    for (uint8_t r = 0; r < 61; r++) {
-      uint16_t baseF = 1800 + (TPS_AXIS[t] * 45) + (r * 20);
-      ecu.fuelMap[t][r] = baseF;
-
+  for (uint8_t t = 0; t < TPS_LEN; t++) {
+    for (uint8_t r = 0; r < RPM_LEN; r++) {
+      ecu.fuelMap[t][r] = 1800 + (TPS_AXIS[t] * 45) + (r * 20);
       int8_t baseI = 12 + (r / 3);
       if (baseI > 34) baseI = 34;
       if (TPS_AXIS[t] > 80 && baseI > 30) baseI = 30;
@@ -105,8 +97,8 @@ void findAxisIndex(uint16_t val, const uint16_t *axis, uint8_t len, uint8_t &idx
 
 void findTpsIndex(uint8_t val, uint8_t &idx, float &frac) {
   if (val <= TPS_AXIS[0]) { idx = 0; frac = 0.0f; return; }
-  if (val >= TPS_AXIS[21]) { idx = 20; frac = 1.0f; return; }
-  for (uint8_t i = 0; i < 21; i++) {
+  if (val >= TPS_AXIS[TPS_LEN - 1]) { idx = TPS_LEN - 2; frac = 1.0f; return; }
+  for (uint8_t i = 0; i < TPS_LEN - 1; i++) {
     if (val >= TPS_AXIS[i] && val <= TPS_AXIS[i + 1]) {
       idx = i;
       frac = (float)(val - TPS_AXIS[i]) / (float)(TPS_AXIS[i + 1] - TPS_AXIS[i]);
@@ -120,23 +112,17 @@ void lookupTables(uint8_t tps, uint16_t rpm, uint16_t &outFuel, int8_t &outIgn) 
   uint8_t tIdx, rIdx;
   float tFrac, rFrac;
   findTpsIndex(tps, tIdx, tFrac);
-  findAxisIndex(rpm, RPM_AXIS, 61, rIdx, rFrac);
+  findAxisIndex(rpm, RPM_AXIS, RPM_LEN, rIdx, rFrac);
 
-  float f00 = ecu.fuelMap[tIdx][rIdx];
-  float f10 = ecu.fuelMap[tIdx + 1][rIdx];
-  float f01 = ecu.fuelMap[tIdx][rIdx + 1];
-  float f11 = ecu.fuelMap[tIdx + 1][rIdx + 1];
-  float f0  = f00 + (f10 - f00) * tFrac;
-  float f1  = f01 + (f11 - f01) * tFrac;
-  outFuel   = (uint16_t)(f0 + (f1 - f0) * rFrac);
+  float f00 = ecu.fuelMap[tIdx][rIdx], f10 = ecu.fuelMap[tIdx + 1][rIdx];
+  float f01 = ecu.fuelMap[tIdx][rIdx + 1], f11 = ecu.fuelMap[tIdx + 1][rIdx + 1];
+  float f0 = f00 + (f10 - f00) * tFrac, f1 = f01 + (f11 - f01) * tFrac;
+  outFuel = (uint16_t)(f0 + (f1 - f0) * rFrac);
 
-  float i00 = ecu.ignMap[tIdx][rIdx];
-  float i10 = ecu.ignMap[tIdx + 1][rIdx];
-  float i01 = ecu.ignMap[tIdx][rIdx + 1];
-  float i11 = ecu.ignMap[tIdx + 1][rIdx + 1];
-  float i0  = i00 + (i10 - i00) * tFrac;
-  float i1  = i01 + (i11 - i01) * tFrac;
-  outIgn    = (int8_t)roundf(i0 + (i1 - i0) * rFrac);
+  float i00 = ecu.ignMap[tIdx][rIdx], i10 = ecu.ignMap[tIdx + 1][rIdx];
+  float i01 = ecu.ignMap[tIdx][rIdx + 1], i11 = ecu.ignMap[tIdx + 1][rIdx + 1];
+  float i0 = i00 + (i10 - i00) * tFrac, i1 = i01 + (i11 - i01) * tFrac;
+  outIgn = (int8_t)roundf(i0 + (i1 - i0) * rFrac);
 }
 
 volatile uint8_t ignState = 0;
@@ -162,9 +148,8 @@ void onInjTimer() {
 
 void onCrankPulse() {
   uint32_t now = micros();
-  uint32_t dt  = now - lastToothTimeUs;
+  uint32_t dt = now - lastToothTimeUs;
   lastToothTimeUs = now;
-
   if (dt < 120) return;
 
   if (prevToothDtUs > 0 && dt > (prevToothDtUs + (prevToothDtUs >> 1))) {
@@ -176,19 +161,15 @@ void onCrankPulse() {
   } else {
     if (syncOk) {
       toothCount++;
-      if (toothCount > TEETH_PHYSICAL) {
-        syncOk = false;
-      }
+      if (toothCount > TEETH_PHYSICAL) syncOk = false;
     }
     usPerDegree = dt / 30;
     prevToothDtUs = dt;
   }
 
   if (!syncOk || usPerDegree == 0) return;
-
   uint32_t rpmCalc = 166667UL / usPerDegree;
   currentRpm = (rpmCalc > 25000) ? 25000 : (uint16_t)rpmCalc;
-
   if (currentRpm >= ecu.revLimiterRpm) {
     digitalWrite(PIN_COIL, LOW);
     digitalWrite(PIN_INJ, LOW);
@@ -205,10 +186,9 @@ void onCrankPulse() {
     uint32_t usToSpark = (uint32_t)(degToSpark * (float)usPerDegree);
 
     if (usToSpark > ecu.dwellTimeUs + 100) {
-      uint32_t usToDwellStart = usToSpark - ecu.dwellTimeUs;
       ignState = 1;
       ignTimer->pause();
-      ignTimer->setOverflow(usToDwellStart, MICROSEC_FORMAT);
+      ignTimer->setOverflow(usToSpark - ecu.dwellTimeUs, MICROSEC_FORMAT);
       ignTimer->refresh();
       ignTimer->resume();
     }
@@ -235,11 +215,10 @@ void handleEspCommand(const String &cmd) {
     Serial1.print(targetIgnDeg); Serial1.print(",");
     Serial1.println(syncOk ? 1 : 0);
   } else if (cmd.startsWith("GET_CELL,")) {
-    int c1 = cmd.indexOf(',');
-    int c2 = cmd.indexOf(',', c1 + 1);
+    int c1 = cmd.indexOf(','), c2 = cmd.indexOf(',', c1 + 1);
     uint8_t t = cmd.substring(c1 + 1, c2).toInt();
     uint8_t r = cmd.substring(c2 + 1).toInt();
-    if (t < 22 && r < 61) {
+    if (t < TPS_LEN && r < RPM_LEN) {
       Serial1.print("CELL,");
       Serial1.print(t); Serial1.print(",");
       Serial1.print(r); Serial1.print(",");
@@ -247,27 +226,32 @@ void handleEspCommand(const String &cmd) {
       Serial1.println(ecu.ignMap[t][r]);
     }
   } else if (cmd.startsWith("SET_FUEL,")) {
-    int c1 = cmd.indexOf(',');
-    int c2 = cmd.indexOf(',', c1 + 1);
-    int c3 = cmd.indexOf(',', c2 + 1);
+    int c1 = cmd.indexOf(','), c2 = cmd.indexOf(',', c1 + 1), c3 = cmd.indexOf(',', c2 + 1);
     uint8_t t = cmd.substring(c1 + 1, c2).toInt();
     uint8_t r = cmd.substring(c2 + 1, c3).toInt();
     uint16_t v = cmd.substring(c3 + 1).toInt();
-    if (t < 22 && r < 61) {
+    if (t < TPS_LEN && r < RPM_LEN) {
       ecu.fuelMap[t][r] = v;
       Serial1.println("OK_FUEL");
     }
   } else if (cmd.startsWith("SET_IGN,")) {
-    int c1 = cmd.indexOf(',');
-    int c2 = cmd.indexOf(',', c1 + 1);
-    int c3 = cmd.indexOf(',', c2 + 1);
+    int c1 = cmd.indexOf(','), c2 = cmd.indexOf(',', c1 + 1), c3 = cmd.indexOf(',', c2 + 1);
     uint8_t t = cmd.substring(c1 + 1, c2).toInt();
     uint8_t r = cmd.substring(c2 + 1, c3).toInt();
     int8_t v = (int8_t)cmd.substring(c3 + 1).toInt();
-    if (t < 22 && r < 61 && v >= -20 && v <= 60) {
+    if (t < TPS_LEN && r < RPM_LEN && v >= -20 && v <= 60) {
       ecu.ignMap[t][r] = v;
       Serial1.println("OK_IGN");
     }
+  } else if (cmd.startsWith("SET_CFG,")) {
+    int c1 = cmd.indexOf(','), c2 = cmd.indexOf(',', c1 + 1), c3 = cmd.indexOf(',', c2 + 1);
+    int c4 = cmd.indexOf(',', c3 + 1), c5 = cmd.indexOf(',', c4 + 1);
+    ecu.revLimiterRpm = cmd.substring(c1 + 1, c2).toInt();
+    ecu.dwellTimeUs   = cmd.substring(c2 + 1, c3).toInt();
+    ecu.injDeadTimeUs = cmd.substring(c3 + 1, c4).toInt();
+    ecu.tpsAdcMin     = cmd.substring(c4 + 1, c5).toInt();
+    ecu.tpsAdcMax     = cmd.substring(c5 + 1).toInt();
+    Serial1.println("OK_CFG");
   }
 }
 
@@ -276,14 +260,12 @@ void setup() {
   pinMode(PIN_INJ, OUTPUT);
   pinMode(PIN_PUMP, OUTPUT);
   pinMode(PIN_LED, OUTPUT);
-
   digitalWrite(PIN_COIL, LOW);
   digitalWrite(PIN_INJ, LOW);
   digitalWrite(PIN_PUMP, HIGH);
   digitalWrite(PIN_LED, HIGH);
 
   loadDefaultMaps();
-
   Serial1.setRx(PA10);
   Serial1.setTx(PA9);
   Serial1.begin(115200);
@@ -295,15 +277,12 @@ void setup() {
   attachInterrupt(digitalPinToInterrupt(PIN_CKP), onCrankPulse, RISING);
 }
 
-unsigned long lastSensorMs = 0;
-unsigned long lastLedMs    = 0;
+unsigned long lastSensorMs = 0, lastLedMs = 0;
 
 void loop() {
   unsigned long nowMs = millis();
-
   if (nowMs - lastSensorMs >= 10) {
     lastSensorMs = nowMs;
-
     uint16_t tpsAdc = analogRead(PIN_TPS);
     rawEotAdc = analogRead(PIN_EOT);
     rawO2Adc  = analogRead(PIN_O2);
@@ -327,10 +306,7 @@ void loop() {
     lookupTables(currentTpsPct, currentRpm, baseFuel, baseIgn);
 
     int32_t fuelCalc = (int32_t)baseFuel;
-    if (rawEotAdc > 2500) {
-      fuelCalc += (fuelCalc * 15) / 100;
-    }
-
+    if (rawEotAdc > 2500) fuelCalc += (fuelCalc * 15) / 100;
     fuelCalc += (fuelCalc * ecu.fuelTrimPct) / 100;
     fuelCalc += ecu.injDeadTimeUs;
 
