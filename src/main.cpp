@@ -1,5 +1,7 @@
 #include <Arduino.h>
 #include <HardwareTimer.h>
+#include <math.h>
+#include <string.h>
 
 #define PIN_CKP        PA0
 #define PIN_TPS        PA1
@@ -16,6 +18,11 @@
 #define TPS_LEN             22
 #define RPM_LEN             57
 
+// Page terakhir flash STM32F103C8T6 (64KB -> page 63 di 0x0800FC00)
+#define FLASH_SAVE_ADDR     0x0800FC00UL
+#define FLASH_PAGE_SIZE     1024U
+#define ECU_MAGIC           0x45464931UL
+
 const uint8_t TPS_AXIS[TPS_LEN] = {
   0, 2, 5, 10, 15, 20, 25, 30, 35, 40, 45,
   50, 55, 60, 65, 70, 75, 80, 85, 90, 95, 100
@@ -31,6 +38,7 @@ const uint16_t RPM_AXIS[RPM_LEN] = {
 };
 
 struct EcuConfig {
+  uint32_t magic;
   uint16_t revLimiterRpm;
   uint16_t crankingPulseUs;
   uint16_t dwellTimeUs;
@@ -51,7 +59,9 @@ volatile uint32_t usPerDegree     = 0;
 volatile uint8_t  toothCount      = 0;
 volatile bool     syncOk          = false;
 volatile uint16_t currentRpm      = 0;
+volatile uint8_t  ignState        = 0;
 
+uint16_t rawTpsAdc      = 0;
 uint8_t  currentTpsPct  = 0;
 uint16_t rawEotAdc      = 0;
 uint16_t rawO2Adc       = 0;
@@ -62,6 +72,7 @@ HardwareTimer *ignTimer = new HardwareTimer(TIM2);
 HardwareTimer *injTimer = new HardwareTimer(TIM3);
 
 void loadDefaultMaps() {
+  ecu.magic           = ECU_MAGIC;
   ecu.revLimiterRpm   = 13500;
   ecu.crankingPulseUs = 4500;
   ecu.dwellTimeUs     = 2800;
@@ -80,6 +91,51 @@ void loadDefaultMaps() {
       ecu.ignMap[t][r] = baseI;
     }
   }
+}
+
+bool loadFromFlash() {
+  const EcuConfig *stored = (const EcuConfig *)FLASH_SAVE_ADDR;
+  if (stored->magic != ECU_MAGIC) return false;
+  if (sizeof(EcuConfig) > (FLASH_PAGE_SIZE * 5)) return false;
+  memcpy(&ecu, stored, sizeof(EcuConfig));
+  return true;
+}
+
+bool burnToFlash() {
+  ecu.magic = ECU_MAGIC;
+  const uint32_t *src = (const uint32_t *)&ecu;
+  uint32_t words = (sizeof(EcuConfig) + 3U) / 4U;
+  uint32_t pages = ((words * 4U) + FLASH_PAGE_SIZE - 1U) / FLASH_PAGE_SIZE;
+
+  __disable_irq();
+  HAL_FLASH_Unlock();
+  __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_EOP | FLASH_FLAG_WRPERR | FLASH_FLAG_PGERR);
+
+  for (uint32_t p = 0; p < pages; p++) {
+    FLASH_EraseInitTypeDef eraseInit;
+    uint32_t pageError = 0;
+    eraseInit.TypeErase   = FLASH_TYPEERASE_PAGES;
+    eraseInit.PageAddress = FLASH_SAVE_ADDR + (p * FLASH_PAGE_SIZE);
+    eraseInit.NbPages     = 1;
+    if (HAL_FLASHEx_Erase(&eraseInit, &pageError) != HAL_OK) {
+      HAL_FLASH_Lock();
+      __enable_irq();
+      return false;
+    }
+  }
+
+  for (uint32_t i = 0; i < words; i++) {
+    uint32_t addr = FLASH_SAVE_ADDR + (i * 4U);
+    if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD, addr, src[i]) != HAL_OK) {
+      HAL_FLASH_Lock();
+      __enable_irq();
+      return false;
+    }
+  }
+
+  HAL_FLASH_Lock();
+  __enable_irq();
+  return true;
 }
 
 void findAxisIndex(uint16_t val, const uint16_t *axis, uint8_t len, uint8_t &idx, float &frac) {
@@ -125,8 +181,6 @@ void lookupTables(uint8_t tps, uint16_t rpm, uint16_t &outFuel, int8_t &outIgn) 
   outIgn = (int8_t)roundf(i0 + (i1 - i0) * rFrac);
 }
 
-volatile uint8_t ignState = 0;
-
 void onIgnTimer() {
   ignTimer->pause();
   if (ignState == 1) {
@@ -169,7 +223,9 @@ void onCrankPulse() {
 
   if (!syncOk || usPerDegree == 0) return;
   uint32_t rpmCalc = 166667UL / usPerDegree;
-  currentRpm = (rpmCalc > 25000) ? 25000 : (uint16_t)rpmCalc;
+  uint16_t rawRpm = (rpmCalc > 25000) ? 25000 : (uint16_t)rpmCalc;
+  currentRpm = (currentRpm == 0) ? rawRpm : (uint16_t)(((uint32_t)rawRpm * 3 + currentRpm) / 4);
+
   if (currentRpm >= ecu.revLimiterRpm) {
     digitalWrite(PIN_COIL, LOW);
     digitalWrite(PIN_INJ, LOW);
@@ -213,7 +269,22 @@ void handleEspCommand(const String &cmd) {
     Serial1.print(currentTpsPct); Serial1.print(",");
     Serial1.print(targetFuelUs); Serial1.print(",");
     Serial1.print(targetIgnDeg); Serial1.print(",");
-    Serial1.println(syncOk ? 1 : 0);
+    Serial1.print(syncOk ? 1 : 0); Serial1.print(",");
+    Serial1.println(rawTpsAdc);
+  } else if (cmd == "GET_TPS_ADC") {
+    Serial1.print("TPS_ADC,");
+    Serial1.println(rawTpsAdc);
+  } else if (cmd == "SAVE_TPS_MIN") {
+    ecu.tpsAdcMin = rawTpsAdc;
+    Serial1.print("OK_TPS_MIN,");
+    Serial1.println(ecu.tpsAdcMin);
+  } else if (cmd == "SAVE_TPS_MAX") {
+    ecu.tpsAdcMax = rawTpsAdc;
+    Serial1.print("OK_TPS_MAX,");
+    Serial1.println(ecu.tpsAdcMax);
+  } else if (cmd == "BURN") {
+    if (burnToFlash()) Serial1.println("OK_BURN");
+    else Serial1.println("ERR_BURN");
   } else if (cmd.startsWith("GET_CELL,")) {
     int c1 = cmd.indexOf(','), c2 = cmd.indexOf(',', c1 + 1);
     uint8_t t = cmd.substring(c1 + 1, c2).toInt();
@@ -232,7 +303,7 @@ void handleEspCommand(const String &cmd) {
     uint16_t v = cmd.substring(c3 + 1).toInt();
     if (t < TPS_LEN && r < RPM_LEN) {
       ecu.fuelMap[t][r] = v;
-      Serial1.println("OK_FUEL");
+      Serial1.println("OK_RAM_FUEL");
     }
   } else if (cmd.startsWith("SET_IGN,")) {
     int c1 = cmd.indexOf(','), c2 = cmd.indexOf(',', c1 + 1), c3 = cmd.indexOf(',', c2 + 1);
@@ -241,7 +312,7 @@ void handleEspCommand(const String &cmd) {
     int8_t v = (int8_t)cmd.substring(c3 + 1).toInt();
     if (t < TPS_LEN && r < RPM_LEN && v >= -20 && v <= 60) {
       ecu.ignMap[t][r] = v;
-      Serial1.println("OK_IGN");
+      Serial1.println("OK_RAM_IGN");
     }
   } else if (cmd.startsWith("SET_CFG,")) {
     int c1 = cmd.indexOf(','), c2 = cmd.indexOf(',', c1 + 1), c3 = cmd.indexOf(',', c2 + 1);
@@ -251,7 +322,7 @@ void handleEspCommand(const String &cmd) {
     ecu.injDeadTimeUs = cmd.substring(c3 + 1, c4).toInt();
     ecu.tpsAdcMin     = cmd.substring(c4 + 1, c5).toInt();
     ecu.tpsAdcMax     = cmd.substring(c5 + 1).toInt();
-    Serial1.println("OK_CFG");
+    Serial1.println("OK_RAM_CFG");
   }
 }
 
@@ -265,7 +336,10 @@ void setup() {
   digitalWrite(PIN_PUMP, HIGH);
   digitalWrite(PIN_LED, HIGH);
 
-  loadDefaultMaps();
+  if (!loadFromFlash()) {
+    loadDefaultMaps();
+  }
+
   Serial1.setRx(PA10);
   Serial1.setTx(PA9);
   Serial1.begin(115200);
@@ -281,15 +355,20 @@ unsigned long lastSensorMs = 0, lastLedMs = 0;
 
 void loop() {
   unsigned long nowMs = millis();
+
   if (nowMs - lastSensorMs >= 10) {
     lastSensorMs = nowMs;
-    uint16_t tpsAdc = analogRead(PIN_TPS);
+    rawTpsAdc = analogRead(PIN_TPS);
     rawEotAdc = analogRead(PIN_EOT);
     rawO2Adc  = analogRead(PIN_O2);
 
-    if (tpsAdc <= ecu.tpsAdcMin) currentTpsPct = 0;
-    else if (tpsAdc >= ecu.tpsAdcMax) currentTpsPct = 100;
-    else currentTpsPct = (uint8_t)(((uint32_t)(tpsAdc - ecu.tpsAdcMin) * 100UL) / (ecu.tpsAdcMax - ecu.tpsAdcMin));
+    if (rawTpsAdc <= ecu.tpsAdcMin) {
+      currentTpsPct = 0;
+    } else if (rawTpsAdc >= ecu.tpsAdcMax) {
+      currentTpsPct = 100;
+    } else if (ecu.tpsAdcMax > ecu.tpsAdcMin) {
+      currentTpsPct = (uint8_t)(((uint32_t)(rawTpsAdc - ecu.tpsAdcMin) * 100UL) / (ecu.tpsAdcMax - ecu.tpsAdcMin));
+    }
 
     if (micros() - lastToothTimeUs > 300000UL) {
       syncOk = false;
