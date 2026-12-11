@@ -1,0 +1,32 @@
+name: Build STM32F103 EFI Firmware
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install PlatformIO
+        run: pip install platformio
+
+      - name: Build firmware (.bin & .hex)
+        run: pio run
+
+      - name: Upload Firmware Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: stm32-efi-firmware
+          path: |
+            .pio/build/bluepill_f103c8/firmware.bin
+            .pio/build/bluepill_f103c8/firmware.hex
+            
