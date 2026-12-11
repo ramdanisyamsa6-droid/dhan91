@@ -11,8 +11,6 @@
 #define PIN_PUMP       PB14  // Relay Fuel Pump
 #define PIN_LED        PC13  // LED Status
 
-HardwareSerial SerialEsp(PA10, PA9); // RX1=PA10, TX1=PA9 -> ESP-01
-
 // ================= KONFIGURASI MESIN =================
 #define TEETH_TOTAL         12
 #define TEETH_PHYSICAL      11     // 12 - 1
@@ -230,23 +228,23 @@ String rxLine = "";
 
 void handleEspCommand(const String &cmd) {
   if (cmd == "PING") {
-    SerialEsp.print("STAT,");
-    SerialEsp.print(currentRpm); SerialEsp.print(",");
-    SerialEsp.print(currentTpsPct); SerialEsp.print(",");
-    SerialEsp.print(targetFuelUs); SerialEsp.print(",");
-    SerialEsp.print(targetIgnDeg); SerialEsp.print(",");
-    SerialEsp.println(syncOk ? 1 : 0);
+    Serial1.print("STAT,");
+    Serial1.print(currentRpm); Serial1.print(",");
+    Serial1.print(currentTpsPct); Serial1.print(",");
+    Serial1.print(targetFuelUs); Serial1.print(",");
+    Serial1.print(targetIgnDeg); Serial1.print(",");
+    Serial1.println(syncOk ? 1 : 0);
   } else if (cmd.startsWith("GET_CELL,")) {
     int c1 = cmd.indexOf(',');
     int c2 = cmd.indexOf(',', c1 + 1);
     uint8_t t = cmd.substring(c1 + 1, c2).toInt();
     uint8_t r = cmd.substring(c2 + 1).toInt();
     if (t < 22 && r < 61) {
-      SerialEsp.print("CELL,");
-      SerialEsp.print(t); SerialEsp.print(",");
-      SerialEsp.print(r); SerialEsp.print(",");
-      SerialEsp.print(ecu.fuelMap[t][r]); SerialEsp.print(",");
-      SerialEsp.println(ecu.ignMap[t][r]);
+      Serial1.print("CELL,");
+      Serial1.print(t); Serial1.print(",");
+      Serial1.print(r); Serial1.print(",");
+      Serial1.print(ecu.fuelMap[t][r]); Serial1.print(",");
+      Serial1.println(ecu.ignMap[t][r]);
     }
   } else if (cmd.startsWith("SET_FUEL,")) {
     int c1 = cmd.indexOf(',');
@@ -257,7 +255,7 @@ void handleEspCommand(const String &cmd) {
     uint16_t v = cmd.substring(c3 + 1).toInt();
     if (t < 22 && r < 61) {
       ecu.fuelMap[t][r] = v;
-      SerialEsp.println("OK_FUEL");
+      Serial1.println("OK_FUEL");
     }
   } else if (cmd.startsWith("SET_IGN,")) {
     int c1 = cmd.indexOf(',');
@@ -268,7 +266,7 @@ void handleEspCommand(const String &cmd) {
     int8_t v = (int8_t)cmd.substring(c3 + 1).toInt();
     if (t < 22 && r < 61 && v >= -20 && v <= 60) {
       ecu.ignMap[t][r] = v;
-      SerialEsp.println("OK_IGN");
+      Serial1.println("OK_IGN");
     }
   }
 }
@@ -284,10 +282,11 @@ void setup() {
   digitalWrite(PIN_PUMP, HIGH);
   digitalWrite(PIN_LED, HIGH);
 
-  analogReadResolution(12);
   loadDefaultMaps();
 
-  SerialEsp.begin(115200);
+  Serial1.setRx(PA10);
+  Serial1.setTx(PA9);
+  Serial1.begin(115200);
 
   ignTimer->attachInterrupt(onIgnTimer);
   injTimer->attachInterrupt(onInjTimer);
@@ -339,8 +338,8 @@ void loop() {
     targetIgnDeg = baseIgn;
   }
 
-  while (SerialEsp.available()) {
-    char c = (char)SerialEsp.read();
+  while (Serial1.available()) {
+    char c = (char)Serial1.read();
     if (c == '\n' || c == '\r') {
       if (rxLine.length() > 0) {
         handleEspCommand(rxLine);
